@@ -55,7 +55,9 @@ You need Linux, a recent ROCm (clang from LLVM 19 or newer), an RX 7900 XT, abou
 
 ```bash
 git clone -b qwen38-port https://github.com/22Caught/llama.cpp-rdna3-int4 llama.cpp-int4 && cd llama.cpp-int4
-# then: build for gfx1100, run test-backend-ops, make the rotated INT4 GGUF, benchmark (SETUP.md steps 2-5)
+examples/rdna3-int4/preflight.sh   # checks your machine and files; run it again any time to see your progress
+# then: build for gfx1100 and make the rotated INT4 GGUF (SETUP.md steps 2-4)
+examples/rdna3-int4/verify.sh      # when it's done: kernels, speed, quality, Q8 cache and a live server test
 ```
 
 The speedup only works with a specially prepared model file (Hadamard-rotated, GPTQ INT4). The guide's Step 3 makes it from the official Qwen3.8-27B weights. Expect an overnight run with the accuracy settings.

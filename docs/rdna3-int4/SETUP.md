@@ -45,6 +45,12 @@ cd llama.cpp-int4
 
 To start from official llama.cpp instead, check out commit `f8caa5e` and run `git apply rdna3-int4-qwen27b.patch` with the patch from this folder; the result is identical. Moving to a newer llama.cpp later needs the port redone; it will not apply blindly.
 
+**Check your machine.** Run the preflight check from the `llama.cpp-int4` folder. It changes nothing: it checks the GPU, the ROCm compiler, RAM, disk space, the Python packages and any files you already made, says how to fix each problem, and tells you which step is next. Run it again any time to see your progress; it saves its results to `preflight-report.txt`.
+
+```bash
+examples/rdna3-int4/preflight.sh
+```
+
 ## Step 2: Build for gfx1100
 
 These are the fork's measured build flags. Point `ROCM_PATH` at your ROCm install (often `/opt/rocm`).
@@ -59,7 +65,7 @@ cmake -S . -B build-rdna3 -DCMAKE_BUILD_TYPE=Release \
 cmake --build build-rdna3 --target llama-bench llama-perplexity llama-server test-backend-ops -j 8
 ```
 
-`-DGGML_CUDA_FA_QUANTS=q8_0-q8_0` is required for a Q8 cache. Without it, every generated token first converts the entire cache to F16, which is crippling at long context.
+`-DGGML_CUDA_FA_QUANTS=q8_0-q8_0` limits the attention kernels to the two cache types this setup uses, F16 (always built) and Q8, which shortens the build. Current llama.cpp includes Q8 by default; just don't leave it out, or every generated token would first convert the whole cache to F16, which is crippling at long context.
 
 Then run the GPU kernel self-test. It compares the GPU against the CPU for each operation, including the new gated-delta-net cases:
 
@@ -157,6 +163,12 @@ export INT4_BIN="$PWD/build-rdna3/bin"
 export INT4_MODEL="$PWD/qwen38-27b-rotq4-gptq.gguf"
 export INT4_HEAD="$PWD/head_iq4_xs.bin"   # optional; leave unset if you skipped Step 4
 export LD_LIBRARY_PATH="$INT4_BIN:$LD_LIBRARY_PATH"
+```
+
+**Run every check at once.** `verify.sh` runs the kernel self-tests and every measurement below (speed, quality, the Q8 cache at 32k tokens), then starts a test server and asks it exact-quote and translation questions (Ancient Greek, Arabic, Hebrew). It takes about 40 minutes (`--quick`: about 15) and writes the results to `summary.md` in a new `int4-verify-<date>` folder; paste that file back when asking for help. If writing speed comes out low, run it again with `--switches` to time each speedup on its own. The sections below explain each measurement if you would rather run them by hand.
+
+```bash
+examples/rdna3-int4/verify.sh --wiki wiki.test.raw
 ```
 
 **Speed.** Ignore each run's first, cold repetition.
