@@ -17,7 +17,8 @@ from gguf import GGUFReader, GGMLQuantizationType as QT
 from scipy.linalg import hadamard
 from safetensors.torch import save_file
 from transformers import AutoConfig, AutoTokenizer
-from transformers.models.qwen3_5.modeling_qwen3_5 import Qwen3_5DecoderLayer, Qwen3_5TextRotaryEmbedding
+# needs a transformers release with Qwen3.5 (5.x or newer); llama.cpp's CI pins an older one, hence the ty ignores here and at create_causal_mask
+from transformers.models.qwen3_5.modeling_qwen3_5 import Qwen3_5DecoderLayer, Qwen3_5TextRotaryEmbedding  # ty: ignore[import-not-found]
 from transformers.masking_utils import create_causal_mask
 
 ap = argparse.ArgumentParser()
@@ -127,7 +128,7 @@ def pick_scale(grp):
     for c in CANDS.to(grp.device):
         s = (amax * c / 7).half().float().clamp_min(1e-8)
         e = ((grp - (grp / s).round().clamp(-8, 7) * s) ** 2).sum(1, keepdim=True)
-        if best is None: best, scale = e, s
+        if best is None or scale is None: best, scale = e, s
         else:
             m = e < best; best = torch.where(m, e, best); scale = torch.where(m, s, scale)
     return scale
@@ -212,7 +213,7 @@ def run_layer(layer, hs, write=True):
         x = hs[c:c + a.bs].to(dev); b = x.shape[0]
         tp, p3 = text_pos[:b], pos3[:, :b]
         pe = rot(x, p3)
-        mask = create_causal_mask(config=cfg, inputs_embeds=x, attention_mask=None, past_key_values=None, position_ids=tp)
+        mask = create_causal_mask(config=cfg, inputs_embeds=x, attention_mask=None, past_key_values=None, position_ids=tp)  # ty: ignore[missing-argument, unknown-argument]
         lm = None if LT[layer.layer_idx_] == "linear_attention" else mask
         y = layer(x, position_embeddings=pe, attention_mask=lm, position_ids=tp)
         if write: hs[c:c + b] = y.to(hs.device)

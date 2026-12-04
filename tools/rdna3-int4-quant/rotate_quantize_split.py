@@ -64,7 +64,7 @@ def main():
     n_mtp = int(r.fields[f"{arch}.nextn_predict_layers"].contents()) if f"{arch}.nextn_predict_layers" in r.fields else 0
     n_main = n_all - n_mtp
     mtp = re.compile(r"^blk\.(\d+)\.")
-    tensors = [t for x in rs for t in x.tensors if not (mtp.match(t.name) and int(mtp.match(t.name).group(1)) >= n_main)]   # drop the multi-token-prediction blocks
+    tensors = [t for x in rs for t in x.tensors if not ((m := mtp.match(t.name)) and int(m.group(1)) >= n_main)]   # drop the multi-token-prediction blocks
     w = GGUFWriter(a.dst, arch)
     for name, f in r.fields.items():
         if name.startswith("GGUF.") or name.startswith("split.") or name in ("general.architecture", f"{arch}.nextn_predict_layers"):
