@@ -21,7 +21,12 @@ OutputVector translate_scale(const NodeContext & context) {
     memcpy(&bias, (float *) context.get_output_op_params() + 1, sizeof(float));
 
     auto scale_node = std::make_shared<ov::op::v0::Constant>(ov::element::f32, ov::Shape{}, std::vector<float>{scale});
-    auto scaled = std::make_shared<ov::op::v1::Multiply>(context.get_input(0), scale_node);
+
+    if (is_recurrent_cache_reset_case(context)) {
+        return translate_recurrent_cache_reset(context);
+    }
+
+    auto scaled = std::make_shared<ov::op::v1::Multiply>(process_view_input_new(context, 0), scale_node);
 
     std::shared_ptr<ov::Node> res;
     if (bias != 0.0f) {
