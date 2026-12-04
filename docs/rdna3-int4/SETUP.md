@@ -4,7 +4,7 @@ Last updated Dec 3, 2026. Part of the `qwen38-port` branch of [22Caught/llama.cp
 
 ## What you get
 
-The `qwen38-port` branch brings the SILVERTHRONE32 RDNA3 INT4 speed path onto llama.cpp master as of commit `f8caa5e` (Nov 19, 2026): it is that commit's source with the port applied, 34 files changed (about 4,500 added lines). The same change is also included as a single patch, [`rdna3-int4-qwen27b.patch`](rdna3-int4-qwen27b.patch), next to this guide.
+The `qwen38-port` branch brings the SILVERTHRONE32 RDNA3 INT4 speed path onto llama.cpp master as of commit `f8caa5e` (Nov 19, 2026): it is that commit's source with the port applied, 36 files changed (about 5,200 added lines, including the check scripts). The same change is also included as a single patch, [`rdna3-int4-qwen27b.patch`](rdna3-int4-qwen27b.patch), next to this guide.
 
 It contains the INT4 WMMA kernels, the RDNA3 gated-delta-net and flash-attention kernels, the decode fusions, the IQ4_XS head cache, the launch scripts and the 27B quantization tools, plus Q8 cache support and multilingual calibration added in the port. It leaves out the fork's Ossicle audio changes.
 
@@ -14,7 +14,7 @@ Realistic target on one RX 7900 XT: about 48 tokens/s decode and about 1,900-2,0
 
 - Every changed GPU file type-checks for gfx1100 with clang 18, host and device side, using stand-in ROCm headers. The check was confirmed to catch real API mistakes.
 - The scheduler, model loader and backend tests built and linked in a full CPU build. The head-cache tool built against the new ggml.
-- The patch applies cleanly to a fresh checkout of `f8caa5e`, and this branch's port commit is byte-identical to it.
+- The patch applies cleanly to a fresh checkout of `f8caa5e`, and this branch's source is byte-identical to the result.
 - A full review on Dec 3 re-ran all of the above and fixed two GPU bugs that type-checking cannot catch, plus one calibration bug (last rows of the change table at the end).
 - Not tested: actual speed, correctness of output, and whether every fusion still matches upstream's newer graph. Step 5 is how you check those.
 

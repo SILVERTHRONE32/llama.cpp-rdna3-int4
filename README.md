@@ -33,7 +33,8 @@ The `qwen38-port` branch is an independent port. It is **not affiliated with or 
 |---|---|
 | `5e851d6` and earlier | Sachin Mahesh's fork, unchanged |
 | Move to upstream llama.cpp f8caa5e | The source of official llama.cpp at `f8caa5e`, as a snapshot (upstream's history between August and November lives in [ggml-org/llama.cpp](https://github.com/ggml-org/llama.cpp)) |
-| Port the RDNA3 INT4 speed path | The port itself: 34 files, about 4,500 added lines, byte-identical to the standalone patch |
+| Port the RDNA3 INT4 speed path | The port itself (34 files, about 4,500 added lines) |
+| Later commits | A Python type-check fix, the preflight and verification scripts, and removal of a CI workflow that upstream left with no jobs. The port plus these, 36 files and about 5,200 added lines, is byte-identical to the standalone patch |
 | Add port README and setup guide | This section, [`docs/rdna3-int4/SETUP.md`](docs/rdna3-int4/SETUP.md) and the patch file |
 
 The port contains:
@@ -73,7 +74,7 @@ The port was prepared without access to an AMD GPU:
   - The CPU build of ggml, llama and `test-backend-ops` succeeds.
   - The head-cache tool builds.
   - The GPTQ maths tests pass, and with default options the GPTQ script reproduces the original script's output bit for bit.
-  - The patch applies cleanly to a fresh `f8caa5e` checkout, and this branch's port commit is byte-identical to it.
+  - The patch applies cleanly to a fresh `f8caa5e` checkout, and this branch's source is byte-identical to the result.
 - **A review pass (Dec 3, 2026)** found and fixed three bugs: one in the decode attention combine, one in a gated-delta-net guard, and one in the calibration mixer.
 - **Not done:** any GPU run. Speed, output correctness, and whether each fused kernel still fires on upstream's newer model graph are unverified. `test-backend-ops` (SETUP.md step 2) and the benchmark and perplexity checks (step 5) are how to verify them. If you run them, results are welcome as an [issue](https://github.com/22Caught/llama.cpp-rdna3-int4/issues).
 
