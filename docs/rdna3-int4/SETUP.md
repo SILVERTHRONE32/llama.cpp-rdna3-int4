@@ -4,7 +4,7 @@ Last updated Dec 3, 2026. Part of the `qwen38-port` branch of [22Caught/llama.cp
 
 ## What you get
 
-The `qwen38-port` branch brings the SILVERTHRONE32 RDNA3 INT4 speed path onto llama.cpp master as of commit `f8caa5e` (Nov 19, 2026): it is that commit's source with the port applied, 36 files changed (about 5,200 added lines, including the check scripts). The same change is also included as a single patch, [`rdna3-int4-qwen27b.patch`](rdna3-int4-qwen27b.patch), next to this guide.
+The `qwen38-port` branch brings the SILVERTHRONE32 RDNA3 INT4 speed path onto llama.cpp master as of commit `f8caa5e` (Nov 19, 2026): it is that commit's source with the port applied, 37 files changed (about 5,400 added lines, including the check scripts). The same change is also included as a single patch, [`rdna3-int4-qwen27b.patch`](rdna3-int4-qwen27b.patch), next to this guide.
 
 It contains the INT4 WMMA kernels, the RDNA3 gated-delta-net and flash-attention kernels, the decode fusions, the IQ4_XS head cache, the launch scripts and the 27B quantization tools, plus Q8 cache support and multilingual calibration added in the port. It leaves out the fork's Ossicle audio changes.
 
@@ -90,11 +90,27 @@ The speedup only works with a specially prepared GGUF: Hadamard-rotated weights,
 
 2. Build a multilingual calibration file. GPTQ tunes the 4-bit weights on sample text; calibrating on English only (as the fork did) leaves other languages less protected. Save plain text in each target language, one UTF-8 file per language or period (for Greek, one file each for Homeric, Classical, Koine, Byzantine and Modern), plus English `wiki.train.raw`. mix_calib.py normalizes everything to Unicode NFC and splits files that have no blank lines between paragraphs, so plain text dumps work as they are. Aim for 800,000 characters per file: the long calibration in step 6 needs over a million tokens in total, and the tool flags files that are short.
 
+   Because the model's main job is translating into English, also give English and translation a bigger share. `make_pairs.py` turns parallel text into paragraphs of an original passage followed by its English translation, so calibration sees the same read-then-write-English pattern as your real use. Good free sources:
+
+   - **Greek, Latin and Hebrew:** the [sol-r/ancient-aligned](https://huggingface.co/datasets/sol-r/ancient-aligned) dataset on Hugging Face, about 70,000 passages and verses with English (Homer, Thucydides, Cicero, Ovid, the Septuagint, the Greek New Testament, the Hebrew Bible, the Vulgate). Download its parquet file from the dataset's Files tab and save it as `ancient-aligned.parquet` (or use its own name in the commands); reading it needs `pip install pyarrow`. If a language name doesn't match, the tool lists the names the file uses.
+   - **Arabic, Persian, Turkish and the modern languages:** [Tatoeba](https://tatoeba.org/en/downloads) sentence pairs. Export each language paired with English as TSV; if English is the first language in your export, add `--english-first`.
+   - **Anything else** you have as two line-by-line matching files (`--src original.txt --tgt english.txt`).
+
+   Then mix everything, giving English WikiText double weight. With the files below, English, counting the English half of each pair, is about a fifth of the mix, and the tool prints each file's share.
+
    ```bash
-   python tools/rdna3-int4-quant/mix_calib.py calib_mix.txt --chars 800000 \
-     wiki.train.raw ar.txt he.txt fa.txt tr.txt it.txt es.txt fr.txt \
+   pip install pyarrow
+   for l in greek latin hebrew; do
+     python tools/rdna3-int4-quant/make_pairs.py pairs_${l}_en.txt --table ancient-aligned.parquet --language $l
+   done
+   python tools/rdna3-int4-quant/make_pairs.py pairs_ar_en.txt --tsv tatoeba_ara_eng.tsv
+   python tools/rdna3-int4-quant/mix_calib.py calib_mix.txt --chars 800000 --weight wiki.train.raw=2 \
+     wiki.train.raw pairs_greek_en.txt pairs_latin_en.txt pairs_hebrew_en.txt pairs_ar_en.txt \
+     ar.txt he.txt fa.txt tr.txt it.txt es.txt fr.txt \
      grc_homeric.txt grc_classical.txt grc_koine.txt grc_byzantine.txt el.txt
    ```
+
+   These datasets are free to use but carry attribution licences (CC BY-SA for ancient-aligned, CC BY for Tatoeba): fine for calibrating your own model; credit them if you ever publish the calibration file.
 
 3. Download the model.
 
@@ -302,6 +318,7 @@ The fork branched from llama.cpp on Aug 3, 2026; upstream moved about 3.5 months
 | Q8 cache, prefill | RDNA3 attention kernel decodes Q8 K/V to F16 as each tile loads | The fork's kernel was F16-only; long documents fell back to upstream, which converts the whole cache every batch |
 | Q8 cache, decode | One-launch attention prep writes Q8 rows, same rounding as upstream (when upstream's cache rotation is off) | The fusion was F16-only and switched off with Q8 |
 | Calibration | Samples spread over the whole text file; new mix_calib.py interleaves languages | The script used only the first 65k tokens, so a multilingual file would calibrate on one language |
+| Calibration for translation | New make_pairs.py (original + English paragraphs from parallel text); mix_calib.py `--weight` for a bigger English share, interleaved evenly | The model's job is translating into English, so calibration should see that pattern, and English shouldn't shrink as more languages are added |
 | Server launcher | INT4_KV, INT4_CTX and INT4_CKPT settings | Cache type, context and checkpoints were hardcoded |
 | GPTQ calibration | --act-order and --sequential options; large calibration sets kept in system RAM; a clear message when the text is too short | Standard GPTQ refinements the script lacked; 512 x 2,048 samples (about 10 GiB) do not fit in VRAM. Off by default, so the original recipe is reproduced bit for bit |
 | Review fix: decode attention combine | Rows are no longer dropped when several warps share one head | Did not affect the 27B on a 7900 XT; other head sizes would have produced wrong output |

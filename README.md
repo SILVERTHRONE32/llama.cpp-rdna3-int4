@@ -34,7 +34,7 @@ The `qwen38-port` branch is an independent port. It is **not affiliated with or 
 | `5e851d6` and earlier | Sachin Mahesh's fork, unchanged |
 | Move to upstream llama.cpp f8caa5e | The source of official llama.cpp at `f8caa5e`, as a snapshot (upstream's history between August and November lives in [ggml-org/llama.cpp](https://github.com/ggml-org/llama.cpp)) |
 | Port the RDNA3 INT4 speed path | The port itself (34 files, about 4,500 added lines) |
-| Later commits | A Python type-check fix, the preflight and verification scripts, and removal of a CI workflow that upstream left with no jobs. The port plus these, 36 files and about 5,200 added lines, is byte-identical to the standalone patch |
+| Later commits | A Python type-check fix, the preflight and verification scripts, the translation-pair calibration tools, and removal of a CI workflow that upstream left with no jobs. The port plus these, 37 files and about 5,400 added lines, is byte-identical to the standalone patch |
 | Add port README and setup guide | This section, [`docs/rdna3-int4/SETUP.md`](docs/rdna3-int4/SETUP.md) and the patch file |
 
 The port contains:
@@ -42,7 +42,7 @@ The port contains:
 - **From the fork, carried forward:** the INT4 WMMA kernels, RDNA3 flash-attention and gated-delta-net kernels, the decode fusions, the optional IQ4_XS output-head cache, the launch scripts (`examples/rdna3-int4/`) and the 27B quantization tools (`tools/rdna3-int4-quant/`). The fork's unrelated Ossicle audio work is left out.
 - **Added in this port:**
   - Q8_0 KV-cache support in the RDNA3 prefill attention kernel and the decode cache-write fusion, so long contexts keep the speedups
-  - multilingual GPTQ calibration (`mix_calib.py`)
+  - multilingual GPTQ calibration (`mix_calib.py`), with translation pairs (`make_pairs.py`) and a bigger English share for translation work
   - optional `--act-order` and `--sequential` GPTQ, and long calibration samples kept in system RAM
   - an 8-bit output-layer option (`--embd q8_0`)
   - removal of hard-coded paths
