@@ -6,7 +6,7 @@
 //   online softmax      (row statistics live in the lanes that hold the row's accumulator elements)
 //   O += P V            (P goes through a small per-wave LDS buffer to become an A operand, V is stored transposed in LDS)
 // K/V tiles that the mask hides completely (causal prefix of later tokens, sliding windows) are skipped.
-// Supported: Q f32, K/V f16, DKQ == DV == 256, f16 mask (or none), no ALiBi / softcap / sinks, K/V length % 32 == 0.  Anything else
+// Supported: Q f32, K/V f16 or q8_0 (dequantized to f16 as the tiles load), DKQ == DV == 256, f16 mask (or none), no ALiBi / softcap / sinks, K/V length % 32 == 0.  Anything else
 // returns false and goes through the regular kernels.
 #include "fattn-rdna3.cuh"
 #include <algorithm>
@@ -45,6 +45,27 @@ __device__ __forceinline__ fa3_h16 fa3_ld16(const _Float16 * p) {
     return __builtin_bit_cast(fa3_h16, t);
 }
 
+// values [8*c8, 8*c8 + 8) of one 256-wide K/V row as f16; a q8_0 row is 8 blocks of 32, so the 8 values sit in one block
+template <bool q8>
+__device__ __forceinline__ uint4 fa3_ld8(const char * row, const int c8) {
+    if constexpr (!q8) {
+        return *(const uint4 *) (row + c8 * 16);
+    } else {
+        static_assert(FA_D % QK8_0 == 0 && QK8_0 % 8 == 0, "q8_0 block layout");
+        const block_q8_0 * blk = (const block_q8_0 *) row + c8 / (QK8_0 / 8);
+        const float d = __half2float(blk->d);
+        const uint16_t * qs = (const uint16_t *) (blk->qs + (c8 % (QK8_0 / 8)) * 8);    // blocks are 2-byte aligned only
+        struct { _Float16 h[8]; } t;
+#pragma unroll
+        for (int i = 0; i < 4; i++) {
+            const uint16_t u = qs[i];
+            t.h[2 * i + 0] = (_Float16) ((float) (int8_t) (u & 0xFF) * d);
+            t.h[2 * i + 1] = (_Float16) ((float) (int8_t) (u >> 8)   * d);
+        }
+        return __builtin_bit_cast(uint4, t);
+    }
+}
+
 struct fa3_params {
     const char * q;  const char * k;  const char * v;  const char * mask;  char * dst;
     int64_t n_tokens, n_kv, n_head, n_head_kv, gqa;
@@ -53,6 +74,7 @@ struct fa3_params {
     float scale;
 };
 
+template <bool k_q8, bool v_q8>
 __global__ void __launch_bounds__(256, 1) fa3_kernel(const fa3_params p) {
     const int tid = threadIdx.x, w = tid >> 5, lane = tid & 31, hh = lane >> 4, lc = lane & 15;
     const int wr = w & 3, wd = w >> 2;                       // row group; half of the head dimension this wave accumulates
@@ -121,7 +143,7 @@ __global__ void __launch_bounds__(256, 1) fa3_kernel(const fa3_params p) {
 #pragma unroll
         for (int e = 0; e < 4; e++) {
             const int idx = tid + 256 * e, r = idx >> 5, c8 = idx & 31;
-            kr[e] = *(const uint4 *) (kb + (kv0 + r) * p.k_nb1 + c8 * 16);
+            kr[e] = fa3_ld8<k_q8>(kb + (kv0 + r) * p.k_nb1, c8);
         }
     };
     if (t_lo <= t_hi) { load_k((int64_t) t_lo * FA_KT); }
@@ -136,7 +158,7 @@ __global__ void __launch_bounds__(256, 1) fa3_kernel(const fa3_params p) {
         }
         // this tile's V rows (lane = K/V position, wave = quarter of the head dim) and mask values, in flight during S
 #pragma unroll
-        for (int q = 0; q < 4; q++) { vr[q] = *(const uint4 *) (vb + (kv0 + lane) * p.v_nb1 + (32 * w + 8 * q) * 2); }
+        for (int q = 0; q < 4; q++) { vr[q] = fa3_ld8<v_q8>(vb + (kv0 + lane) * p.v_nb1, 4 * w + q); }
 #pragma unroll
         for (int i = 0; i < 8; i++) {
             const int row = 16 * wr + 2 * i + hh;
@@ -218,7 +240,9 @@ bool ggml_cuda_flash_attn_ext_rdna3(ggml_backend_cuda_context & ctx, ggml_tensor
     static const bool enabled = !getenv("GGML_FA_RDNA3") || atoi(getenv("GGML_FA_RDNA3")) != 0;
     if (!enabled || !GGML_CUDA_CC_IS_RDNA3(ggml_cuda_info().devices[ctx.device].cc)) { return false; }
     const ggml_tensor * Q = dst->src[0], * K = dst->src[1], * V = dst->src[2], * mask = dst->src[3], * sinks = dst->src[4];
-    if (sinks || Q->type != GGML_TYPE_F32 || K->type != GGML_TYPE_F16 || V->type != GGML_TYPE_F16 || dst->type != GGML_TYPE_F32) { return false; }
+    static const bool q8_ok = !getenv("GGML_FA_RDNA3_Q8") || atoi(getenv("GGML_FA_RDNA3_Q8")) != 0;
+    const auto kv_type_ok = [](ggml_type t) { return t == GGML_TYPE_F16 || (q8_ok && t == GGML_TYPE_Q8_0); };
+    if (sinks || dst->src[5] || Q->type != GGML_TYPE_F32 || !kv_type_ok(K->type) || !kv_type_ok(V->type) || dst->type != GGML_TYPE_F32) { return false; }
     if (Q->ne[0] != FA_D || K->ne[0] != FA_D || V->ne[0] != FA_D || Q->ne[1] < 16) { return false; }
     float scale, max_bias, softcap;
     memcpy(&scale, (const float *) dst->op_params + 0, sizeof(float));
@@ -228,7 +252,10 @@ bool ggml_cuda_flash_attn_ext_rdna3(ggml_backend_cuda_context & ctx, ggml_tensor
     if (K->ne[1] % FA_KT != 0 || K->ne[1] != V->ne[1] || K->ne[2] != V->ne[2] || Q->ne[2] % K->ne[2] != 0 || Q->ne[3] != K->ne[3]) { return false; }
     const int gqa = (int) (Q->ne[2] / K->ne[2]);
     if (gqa < 1 || FA_R % gqa != 0) { return false; }
-    if (Q->nb[0] != 4 || K->nb[0] != 2 || V->nb[0] != 2 || (Q->nb[1] % 16) || (K->nb[1] % 16) || (V->nb[1] % 16)) { return false; }
+    if (Q->nb[0] != 4 || (Q->nb[1] % 16) || K->nb[0] != ggml_type_size(K->type) || V->nb[0] != ggml_type_size(V->type)) { return false; }
+    // f16 rows are read 16 bytes at a time, q8_0 rows 2 bytes at a time
+    const auto rows_aligned = [](const ggml_tensor * t) { const size_t a = t->type == GGML_TYPE_F16 ? 16 : 2; return t->nb[1] % a == 0 && t->nb[2] % a == 0 && (uintptr_t) t->data % a == 0; };
+    if (!rows_aligned(K) || !rows_aligned(V)) { return false; }
     if (mask && (mask->type != GGML_TYPE_F16 || mask->ne[2] != 1 || mask->ne[0] != K->ne[1] || mask->ne[1] < Q->ne[1] || (mask->nb[1] % 16) || mask->nb[0] != 2)) { return false; }
 
     fa3_params p;
@@ -245,7 +272,16 @@ bool ggml_cuda_flash_attn_ext_rdna3(ggml_backend_cuda_context & ctx, ggml_tensor
     const size_t smem = ((size_t) FA_R * FA_DP + (size_t) std::max(FA_D * FA_VP, FA_KT * FA_DP) + 4 * 16 * FA_PP) * sizeof(_Float16) + 2 * sizeof(int);
     const int tok_per_blk = FA_R / gqa;
     const dim3 grid((unsigned) ((Q->ne[1] + tok_per_blk - 1) / tok_per_blk), (unsigned) K->ne[2], (unsigned) Q->ne[3]);
-    fa3_kernel<<<grid, 256, smem, ctx.stream()>>>(p);
+    const bool k_q8 = K->type == GGML_TYPE_Q8_0, v_q8 = V->type == GGML_TYPE_Q8_0;
+    if (k_q8 && v_q8) {
+        fa3_kernel<true,  true ><<<grid, 256, smem, ctx.stream()>>>(p);
+    } else if (k_q8) {
+        fa3_kernel<true,  false><<<grid, 256, smem, ctx.stream()>>>(p);
+    } else if (v_q8) {
+        fa3_kernel<false, true ><<<grid, 256, smem, ctx.stream()>>>(p);
+    } else {
+        fa3_kernel<false, false><<<grid, 256, smem, ctx.stream()>>>(p);
+    }
     CUDA_CHECK(cudaGetLastError());
     return true;
 }

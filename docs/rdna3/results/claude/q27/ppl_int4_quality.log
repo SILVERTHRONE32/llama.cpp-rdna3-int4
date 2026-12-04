@@ -1,9 +1,0 @@
-0.06.289.260 I 
-0.06.289.591 I system_info: n_threads = 12 (n_threads_batch = 12) / 12 | ROCm : NO_VMM = 1 | CPU : SSE3 = 1 | SSSE3 = 1 | AVX = 1 | AVX2 = 1 | F16C = 1 | FMA = 1 | BMI2 = 1 | AVX512 = 1 | AVX512_VBMI = 1 | AVX512_VNNI = 1 | AVX512_BF16 = 1 | LLAMAFILE = 1 | OPENMP = 1 | REPACK = 1 | 
-0.06.289.602 I perplexity: tokenizing the input ..
-0.06.629.315 I perplexity: tokenization took 339.708 ms
-0.06.629.374 I perplexity: calculating perplexity over 3 chunks, n_ctx=512, batch_size=512, n_seq=1
-0.07.412.552 I perplexity: 0.78 seconds per pass - ETA 0.03 minutes
-[1]4.2727,[2]5.7213,[3]5.2317,
-0.08.464.236 I Final estimate: PPL = 5.2317 +/- 0.47808
-

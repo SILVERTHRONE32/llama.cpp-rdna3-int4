@@ -1429,6 +1429,7 @@ void ggml_cuda_int4_matvec(ggml_backend_cuda_context & ctx, const ggml_tensor * 
     bool gate = false;
     if (fusion) {
         GGML_ASSERT(fusion->x_scale == nullptr && fusion->gate_scale == nullptr);
+        GGML_ASSERT(fusion->glu_limit == 0.0f && fusion->shared_up == nullptr && fusion->shared_gate == nullptr && "fusion not supported by INT4 matvec");
         if (fusion->x_bias) xb = (const float *) fusion->x_bias->data;
         if (fusion->gate_bias) gb = (const float *) fusion->gate_bias->data;
         if (fusion->gate) { g = get_weights(stream, fusion->gate); GGML_ASSERT(g.inplace && fusion->gate->ne[1] == M && fusion->gate->ne[0] == K); gate = true; glu = (int) fusion->glu_op; }
