@@ -156,7 +156,7 @@ If the converter split the BF16 file into shards, list every shard in order in s
 
 The fork stores the output layer a second time as IQ4_XS to cut decode memory traffic (head time 1.34 to 0.86 ms per token). The cache is made once from the Q6_K head in your INT4 GGUF.
 
-Skipping it costs a few percent of decode speed and nothing else. For the 9B or 4B models (for example on a 7700 XT, built with `-DAMDGPU_TARGETS=gfx1101`), skip this step: just leave `INT4_HEAD` unset in Step 5, and set `INT4_ALIAS` to name the model the server reports.
+Skipping it costs a few percent of decode speed and nothing else. For the 9B or 4B, skip this step; see [Using the 4B or 9B](#using-the-4b-or-9b).
 
 ```bash
 c++ -O3 -fopenmp -Iggml/include -Iggml/src examples/rdna3-int4/quantize_head.cpp \
@@ -267,6 +267,53 @@ INT4_KV=q8_0 INT4_CTX=98304 INT4_CKPT=8 GGML_INT4_PREFILL=quality \
 ```
 
 No setting makes a model fully reliable at citing: any model can paraphrase while calling it a quote, or misattribute a line. Ask for word-for-word quotes with their location in the document, so each one is quick to check.
+
+## Using the 4B or 9B
+
+Sachin Mahesh's fork began with Qwen3.5-4B and Qwen3.5-9B before reaching the 27B, and this port keeps their kernel tuning. The steps are the same, with smaller files and much higher speed. He measured both on an RX 7900 XT with his earlier builds; on this version they should work but haven't been run yet. They know and reason less than the 27B, so they suit lighter work, or a quick first test of the whole setup before the 27B's overnight calibration.
+
+| | Qwen3.5-4B | Qwen3.5-9B | Qwen3.8-27B |
+|---|---:|---:|---:|
+| Prompt reading (fast preset) | ~11,000 tok/s | ~6,600 tok/s | ~2,000 tok/s |
+| Writing | ~200 tok/s | ~126 tok/s | ~48 tok/s |
+| Model in VRAM | ~3.4 GB | ~5.5 GB | ~15.9 GB |
+| Quality cost, quality preset | +1.9% perplexity | +1.3% | +1.3% |
+| Q8 cache per token | ~17 KB | ~17 KB | ~34 KB |
+| Context on a 20 GB card | all 262,144 tokens | all 262,144 tokens | ~85-115k tokens |
+| Free disk needed | ~25 GB | ~50 GB | ~140 GB |
+| RAM for the GPTQ step | 16 GB | 24 GB | 32 GB |
+
+What changes:
+
+- **Preflight:** add the size, `examples/rdna3-int4/preflight.sh --size 9b` (or `4b`), so it checks the right file names, disk and RAM.
+- **Step 3:** the same commands and calibration options, with the model's own names (below). Keep `--embd q8_0`. The 4B uses one word table for both reading and writing ("tied embeddings"), so that option covers both; nothing else changes.
+- **Step 4:** skip it; the head cache is for the 27B only.
+- **Step 5:** point `INT4_MODEL` at the new file, leave `INT4_HEAD` unset, and set `INT4_ALIAS` to the name the server should report. Both models fit their full context on a 20 GB card. `verify.sh` recognises the model from the file and uses its own speed targets.
+- **Other RDNA3 cards:** on an RX 7600/7700/7800, build with `-DAMDGPU_TARGETS=gfx1101` (or `gfx1102`; preflight tells you which). That's untested; the 9B fits a 12 GB card comfortably.
+
+For the 9B (for the 4B, change `9b`/`9B` to `4b`/`4B` throughout):
+
+```bash
+examples/rdna3-int4/preflight.sh --size 9b
+huggingface-cli download Qwen/Qwen3.5-9B --local-dir qwen35-9b
+GGUF_NO_SHARED_INPUT_MERGE=1 python convert_hf_to_gguf.py qwen35-9b \
+  --outtype bf16 --no-mtp --outfile qwen35-9b-bf16.gguf
+python tools/rdna3-int4-quant/gptq_layerwise.py --gguf qwen35-9b-bf16.gguf \
+  --hf qwen35-9b --calib-text wiki.train.raw --validate 4
+python tools/rdna3-int4-quant/gptq_layerwise.py --gguf qwen35-9b-bf16.gguf \
+  --hf qwen35-9b --calib-text calib_mix.txt --group 32 \
+  --calib 512 --ctx 2048 --bs 4 --act-order --sequential \
+  --out gptq9b_g32.safetensors
+python tools/rdna3-int4-quant/rotate_quantize_split.py qwen35-9b-rotq4-gptq.gguf \
+  qwen35-9b-bf16.gguf --blocks gptq9b_g32.safetensors --embd q8_0
+
+export INT4_MODEL="$PWD/qwen35-9b-rotq4-gptq.gguf"; unset INT4_HEAD
+examples/rdna3-int4/verify.sh --wiki wiki.test.raw
+INT4_ALIAS=qwen3.5-9b-int4 INT4_KV=q8_0 INT4_CTX=262144 INT4_CKPT=8 GGML_INT4_PREFILL=quality \
+  examples/rdna3-int4/serve.sh --spec-type ngram-simple
+```
+
+The same `calib_mix.txt` works for all three models.
 
 ## Troubleshooting and switches
 

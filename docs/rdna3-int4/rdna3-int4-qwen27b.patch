@@ -22,17 +22,19 @@ index 37653546..af42b000 100644
  
 diff --git a/examples/rdna3-int4/preflight.sh b/examples/rdna3-int4/preflight.sh
 new file mode 100755
-index 00000000..bda89ee5
+index 00000000..43ab7282
 --- /dev/null
 +++ b/examples/rdna3-int4/preflight.sh
-@@ -0,0 +1,326 @@
+@@ -0,0 +1,342 @@
 +#!/usr/bin/env bash
 +# Preflight check for the RDNA3 INT4 Qwen3.8-27B setup (docs/rdna3-int4/SETUP.md).
 +# Read-only: it inspects the machine and your files and changes nothing.
 +#
 +# Run it from the llama.cpp-int4 folder, before you start and again at any point to see your progress:
-+#     examples/rdna3-int4/preflight.sh [--work DIR] [--build DIR]
++#     examples/rdna3-int4/preflight.sh [--size 27b|9b|4b] [--work DIR] [--build DIR]
 +#
++#   --size S     which model you are making: 27b (Qwen3.8-27B, the default), 9b or 4b (Qwen3.5-9B / 4B);
++#                sets the file names, disk and RAM the checks expect
 +#   --work DIR   folder that holds the model files and texts (default: the current folder)
 +#   --build DIR  build folder from SETUP.md step 2 (default: build-rdna3)
 +#
@@ -43,15 +45,24 @@ index 00000000..bda89ee5
 +
 +work=$PWD
 +build=build-rdna3
++size=27b
 +while (( $# )); do
 +    case "$1" in
++        --size)  size=${2:?--size needs 27b, 9b or 4b}; shift 2 ;;
 +        --work)  work=${2:?--work needs a folder}; shift 2 ;;
 +        --build) build=${2:?--build needs a folder}; shift 2 ;;
-+        -h|--help) sed -n '2,13p' "$0"; exit 0 ;;
++        -h|--help) sed -n '2,15p' "$0"; exit 0 ;;
 +        *) echo "unknown option: $1 (try --help)" >&2; exit 2 ;;
 +    esac
 +done
 +[[ -d $work ]] || { echo "work folder not found: $work" >&2; exit 2; }
++# per model: file-name stem, GPTQ output name, GiB for download / BF16 GGUF / INT4 GGUF, RAM pass/warn in GiB
++case $size in
++    27b) stem=qwen38-27b; gptq_out=gptq27b_g32.safetensors; d_hf=55; d_bf16=55; d_int4=17; ram_ok=30; ram_min=23; label="Qwen3.8-27B" ;;
++    9b)  stem=qwen35-9b;  gptq_out=gptq9b_g32.safetensors;  d_hf=20; d_bf16=18; d_int4=7;  ram_ok=22; ram_min=14; label="Qwen3.5-9B" ;;
++    4b)  stem=qwen35-4b;  gptq_out=gptq4b_g32.safetensors;  d_hf=10; d_bf16=9;  d_int4=4;  ram_ok=14; ram_min=10; label="Qwen3.5-4B" ;;
++    *) echo "--size must be 27b, 9b or 4b" >&2; exit 2 ;;
++esac
 +work=$(cd "$work" && pwd)
 +report="$work/preflight-report.txt"
 +: > "$report" 2>/dev/null || report=/dev/null
@@ -68,7 +79,7 @@ index 00000000..bda89ee5
 +have()    { command -v "$1" >/dev/null 2>&1; }
 +gb()      { awk -v k="$1" 'BEGIN { printf "%.1f", k / 1048576 }'; }   # KiB -> GiB
 +
-+out "RDNA3 INT4 preflight, $(date '+%Y-%m-%d %H:%M'), work folder $work"
++out "RDNA3 INT4 preflight for $label, $(date '+%Y-%m-%d %H:%M'), work folder $work"
 +
 +# ---------------------------------------------------------------- source tree
 +section "1. Source"
@@ -92,24 +103,23 @@ index 00000000..bda89ee5
 +
 +mem_kib=$(awk '/^MemTotal:/ { print $2 }' /proc/meminfo 2>/dev/null || echo 0)
 +mem_g=$(gb "$mem_kib")
-+if   (( mem_kib >= 30 * 1048576 )); then pass "RAM ${mem_g} GiB"
-+elif (( mem_kib >= 23 * 1048576 )); then warn "RAM ${mem_g} GiB: 32 GB is recommended; for the long calibration try --hidden-on gpu or fewer samples (--calib 256)"
-+else fail "RAM ${mem_g} GiB: the GPTQ step needs about 32 GB"; fi
++if   (( mem_kib >= ram_ok * 1048576 )); then pass "RAM ${mem_g} GiB"
++elif (( mem_kib >= ram_min * 1048576 )); then warn "RAM ${mem_g} GiB: tight for the long calibration of the $label; try fewer samples (--calib 256)"
++else fail "RAM ${mem_g} GiB: the GPTQ step for the $label needs about $((ram_ok + 2)) GB"; fi
 +
 +threads=$(nproc 2>/dev/null || echo 0)
 +if (( threads >= 12 )); then pass "$threads CPU threads"
 +else warn "$threads CPU threads: run.sh uses 12; add -t $threads at the end of run.sh/serve.sh commands"; fi
 +
 +# disk: count only what is still to be made
-+f_hf="$work/qwen38-27b"; f_bf16="$work/qwen38-27b-bf16.gguf"; f_gptq="$work/gptq27b_g32.safetensors"
-+f_int4="$work/qwen38-27b-rotq4-gptq.gguf"
++f_hf="$work/$stem"; f_gptq="$work/$gptq_out"; f_int4="$work/$stem-rotq4-gptq.gguf"
 +shopt -s nullglob
-+bf16_files=("$work"/qwen38-27b-bf16*.gguf)
++bf16_files=("$work/$stem"-bf16*.gguf)
 +shopt -u nullglob
 +need=10
-+[[ -f $f_int4 ]] || need=$((need + 17))
-+[[ -f $f_int4 || ${#bf16_files[@]} -gt 0 ]] || need=$((need + 55))
-+[[ -f $f_int4 || -f $f_hf/config.json ]] || need=$((need + 55))
++[[ -f $f_int4 ]] || need=$((need + d_int4))
++[[ -f $f_int4 || ${#bf16_files[@]} -gt 0 ]] || need=$((need + d_bf16))
++[[ -f $f_int4 || -f $f_hf/config.json ]] || need=$((need + d_hf))
 +[[ -d $build ]] || need=$((need + 5))
 +avail_kib=$(df -Pk "$work" 2>/dev/null | awk 'NR == 2 { print $4 }')
 +avail_g=$(gb "${avail_kib:-0}")
@@ -150,10 +160,14 @@ index 00000000..bda89ee5
 +        while IFS='|' read -r name mk; do
 +            info "GPU $i: $name ${mk:+($mk)}"
 +            [[ $name == gfx1100 && $gfx_idx -lt 0 ]] && gfx_idx=$i
++            [[ $name =~ ^gfx110[12]$ && -z ${other_rdna3:-} ]] && other_rdna3="$i:$name"
 +            i=$((i + 1))
 +        done <<< "$gpus"
-+        if (( gfx_idx < 0 )); then
-+            fail "no gfx1100 GPU (RX 7900 XT/XTX) found: the INT4 kernels only run on gfx1100"
++        if (( gfx_idx < 0 )) && [[ -n ${other_rdna3:-} && $size != 27b ]]; then
++            target=${other_rdna3#*:}
++            warn "GPU ${other_rdna3%%:*} is $target (an RX 7600/7700/7800-class RDNA3 card): untested; build with -DAMDGPU_TARGETS=$target and set HIP_VISIBLE_DEVICES=${other_rdna3%%:*}"
++        elif (( gfx_idx < 0 )); then
++            fail "no gfx1100 GPU (RX 7900 XT/XTX) found: the INT4 kernels were built and measured on gfx1100"
 +        elif (( gfx_idx == 0 )) || [[ -n ${HIP_VISIBLE_DEVICES:-} ]]; then
 +            pass "gfx1100 is GPU $gfx_idx${HIP_VISIBLE_DEVICES:+ (HIP_VISIBLE_DEVICES=$HIP_VISIBLE_DEVICES)}"
 +        else
@@ -164,6 +178,7 @@ index 00000000..bda89ee5
 +    fail "rocminfo not found (is ROCm installed?)"
 +fi
 +
++target=${target:-gfx1100}
 +clang="$rocm/llvm/bin/clang++"
 +if [[ -x $clang ]]; then
 +    cver=$("$clang" --version 2>/dev/null | head -1)
@@ -181,8 +196,8 @@ index 00000000..bda89ee5
 +    *acc = __builtin_amdgcn_wmma_i32_16x16x16_iu4_w32(true, a, true, a, *acc, false);
 +}
 +EOF
-+    if err=$("$clang" -x hip --offload-arch=gfx1100 --cuda-device-only -nogpuinc -nogpulib -O1 -c "$tmp/probe.hip" -o "$tmp/probe.o" 2>&1); then
-+        pass "compiler builds the INT4 buffer-load and WMMA instructions for gfx1100"
++    if err=$("$clang" -x hip --offload-arch="$target" --cuda-device-only -nogpuinc -nogpulib -O1 -c "$tmp/probe.hip" -o "$tmp/probe.o" 2>&1); then
++        pass "compiler builds the INT4 buffer-load and WMMA instructions for $target"
 +    else
 +        fail "compiler can't build the INT4 kernels (clang ${cmaj:-?}; needs LLVM 19 or newer): upgrade ROCm. First error: $(grep -m1 error <<< "$err")"
 +    fi
@@ -228,7 +243,7 @@ index 00000000..bda89ee5
 +if [[ -f $build/CMakeCache.txt ]]; then
 +    cache="$build/CMakeCache.txt"
 +    if grep -q '^GGML_HIP:BOOL=ON' "$cache"; then pass "$build configured for HIP"; else fail "$build is not a HIP build: reconfigure with the cmake command in step 2"; fi
-+    if grep -qE '^(AMDGPU_TARGETS|GPU_TARGETS)[^=]*=.*gfx1100' "$cache"; then pass "$build targets gfx1100"; else fail "$build doesn't target gfx1100 (-DAMDGPU_TARGETS=gfx1100)"; fi
++    if grep -qE "^(AMDGPU_TARGETS|GPU_TARGETS)[^=]*=.*$target" "$cache"; then pass "$build targets $target"; else fail "$build doesn't target $target (-DAMDGPU_TARGETS=$target)"; fi
 +    if grep -qE '^GGML_CUDA_FA_QUANTS[^=]*=.*q8_0' "$cache"; then pass "$build has the Q8 cache kernels"
 +    else warn "$build lacks -DGGML_CUDA_FA_QUANTS=q8_0-q8_0: a Q8 cache would be very slow"; fi
 +    absent=()
@@ -290,7 +305,7 @@ index 00000000..bda89ee5
 +else fail "Hugging Face download tool missing: pip install huggingface_hub"; fi
 +
 +# ---------------------------------------------------------------- files and progress
-+section "6. Your files and progress (guide's default names, in $work)"
++section "6. Your files and progress ($label, guide's default names, in $work)"
 +next=""
 +[[ -f $work/wiki.train.raw ]] && pass "wiki.train.raw present" || { warn "wiki.train.raw missing (WikiText-2 raw, needed in step 3)"; next=${next:-"get WikiText-2 raw (wiki.train.raw, wiki.test.raw)"}; }
 +[[ -f $work/wiki.test.raw ]] && pass "wiki.test.raw present" || warn "wiki.test.raw missing (needed for the quality check in step 5)"
@@ -314,9 +329,9 @@ index 00000000..bda89ee5
 +print(f"{len(files)}|{' '.join(bad)}")
 +EOF
 +)
-+    if [[ $shards == noindex || -z $shards ]]; then info "qwen38-27b downloaded (couldn't verify the shards)"
-+    elif [[ ${shards#*|} == "" ]]; then pass "qwen38-27b download complete (${shards%%|*} weight files)"
-+    else fail "qwen38-27b download incomplete, missing: ${shards#*|} (run the download command again)"; fi
++    if [[ $shards == noindex || -z $shards ]]; then info "$stem downloaded (couldn't verify the shards)"
++    elif [[ ${shards#*|} == "" ]]; then pass "$stem download complete (${shards%%|*} weight files)"
++    else fail "$stem download incomplete, missing: ${shards#*|} (run the download command again)"; fi
 +elif [[ ! -f $f_int4 ]]; then
 +    info "model not downloaded yet (step 3.3)"; next=${next:-"step 3.3: download the model"}
 +fi
@@ -330,17 +345,18 @@ index 00000000..bda89ee5
 +from gguf import GGUFReader
 +r = GGUFReader(sys.argv[1])
 +f = r.fields.get("ossicle.int4_rotation_block")
-+head = next((t.tensor_type.name for t in r.tensors if t.name == "output.weight"), "?")
++head = next((t.tensor_type.name for t in r.tensors if t.name == "output.weight"), "tied to the embeddings")
 +print(("yes" if f is not None else "no") + "|" + head)
 +EOF
 +)
 +    if [[ ${meta%%|*} == yes ]]; then pass "rotated INT4 GGUF present (step 3.7 done), output layer ${meta#*|}"
-+    elif [[ ${meta%%|*} == no ]]; then fail "qwen38-27b-rotq4-gptq.gguf has no rotation tag: it isn't the rotated INT4 file, redo step 3.7"
++    elif [[ ${meta%%|*} == no ]]; then fail "$(basename "$f_int4") has no rotation tag: it isn't the rotated INT4 file, redo step 3.7"
 +    else info "rotated INT4 GGUF present (couldn't read its metadata)"; fi
 +else
 +    next=${next:-"step 3.7: write the rotated INT4 GGUF"}
 +fi
-+[[ -f $work/head_iq4_xs.bin ]] && info "head cache present (optional step 4)"
++[[ -f $work/head_iq4_xs.bin && $size == 27b ]] && info "head cache present (optional step 4)"
++[[ -f $f_int4 ]] && next=""          # the model file is made: earlier steps no longer matter
 +if [[ -z $next ]]; then
 +    if [[ -x $build/bin/llama-bench ]]; then next="step 5, or the full check: examples/rdna3-int4/verify.sh"; else next="step 2: build"; fi
 +fi
@@ -440,13 +456,14 @@ index 00000000..c77d629d
 +    --ctx-checkpoints "${INT4_CKPT:-0}" --fit on --fit-target 664 --spec-type none "$@"
 diff --git a/examples/rdna3-int4/verify.sh b/examples/rdna3-int4/verify.sh
 new file mode 100755
-index 00000000..6bd7a642
+index 00000000..16205d16
 --- /dev/null
 +++ b/examples/rdna3-int4/verify.sh
-@@ -0,0 +1,378 @@
+@@ -0,0 +1,394 @@
 +#!/usr/bin/env bash
-+# Full check of a finished RDNA3 INT4 Qwen3.8-27B setup (docs/rdna3-int4/SETUP.md): the model file, GPU kernel
-+# self-tests, speed, quality, the Q8 cache, and a live server test with exact-quote and translation questions.
++# Full check of a finished RDNA3 INT4 setup (docs/rdna3-int4/SETUP.md): the model file, GPU kernel self-tests,
++# speed, quality, the Q8 cache, and a live server test with exact-quote and translation questions.
++# Works for Qwen3.8-27B, Qwen3.5-9B and Qwen3.5-4B: it recognises the model from the file and uses its targets.
 +#
 +# Run it from the llama.cpp-int4 folder once step 3 is done, with the same variables as step 5:
 +#     export INT4_BIN="$PWD/build-rdna3/bin" INT4_MODEL="$PWD/qwen38-27b-rotq4-gptq.gguf"
@@ -545,7 +562,7 @@ index 00000000..6bd7a642
 +rocm_ver=$(cat "${ROCM_PATH:-/opt/rocm}/.info/version" 2>/dev/null || echo unknown)
 +commit=$(git rev-parse --short HEAD 2>/dev/null || echo unknown)
 +model_size=$(du -h "$INT4_MODEL" 2>/dev/null | cut -f1)
-+setup_info="GPU: ${gpu:-unknown} (HIP_VISIBLE_DEVICES=$HIP_VISIBLE_DEVICES) | ROCm $rocm_ver | source commit $commit | model $(basename "$INT4_MODEL") ($model_size) | head cache: ${INT4_HEAD:+yes}${INT4_HEAD:-no}"
++setup_info="GPU: ${gpu:-unknown} (HIP_VISIBLE_DEVICES=$HIP_VISIBLE_DEVICES) | ROCm $rocm_ver | source commit $commit | model $(basename "$INT4_MODEL") ($model_size) | head cache: $([[ -n ${INT4_HEAD:-} ]] && echo yes || echo no)"
 +echo "$setup_info"
 +
 +# ---------------------------------------------------------------- 1. model file
@@ -562,19 +579,32 @@ index 00000000..6bd7a642
 +types = {t.name: t.tensor_type.name for t in r.tensors}
 +mtp = sum(1 for t in types if t.startswith(f"blk.{n}."))
 +q4 = sum(1 for t, ty in types.items() if ty == "Q4_0")
-+print(f"{val('ossicle.int4_rotation_block')}|{val('ossicle.int4_scale_group')}|{arch}|{n}|{mtp}|{q4}|{types.get('output.weight', '?')}|{types.get('token_embd.weight', '?')}")
++print(f"{val('ossicle.int4_rotation_block')}|{val('ossicle.int4_scale_group')}|{arch}|{n}|{mtp}|{q4}|{types.get('output.weight', 'tied')}|{types.get('token_embd.weight', '?')}|{val(f'{arch}.embedding_length')}")
 +EOF
 +)
-+IFS='|' read -r rot grp arch nl mtp q4 head emb <<< "$(tail -1 <<< "$meta")"
++IFS='|' read -r rot grp arch nl mtp q4 head emb hid <<< "$(tail -1 <<< "$meta")"
++case "${hid:-}/${nl:-}" in
++    5120/64) size=27b; model_name="Qwen3.8-27B" ;;
++    4096/32) size=9b;  model_name="Qwen3.5-9B" ;;
++    2560/32) size=4b;  model_name="Qwen3.5-4B" ;;
++    *)       size=unknown; model_name="unrecognised" ;;
++esac
++# targets per model: Sachin Mahesh's RX 7900 XT measurements (fast preset), "fine" about 90% of them, "investigate" about 75-80%
++case $size in
++    9b) PP512=(6000 5000) PP2048=(5900 4900) TG=(114 100) TG32K=90  TG32K_EXP="about 105-120 (rough estimate)" PPL_MAX=25 GAP=(6 10) GAP_EXP="about +3%" SRV_TG=100 ;;
++    4b) PP512=(9900 8300) PP2048=(9500 8000) TG=(180 160) TG32K=140 TG32K_EXP="about 170-190 (rough estimate)" PPL_MAX=30 GAP=(9 13) GAP_EXP="about +7%" SRV_TG=160 ;;
++    *)  PP512=(1800 1500) PP2048=(1700 1400) TG=(44 40)   TG32K=38  TG32K_EXP="about 42-46" PPL_MAX=20 GAP=(6 10) GAP_EXP="about +3%" SRV_TG=40 ;;
++esac
 +if [[ -z ${head:-} ]]; then
 +    record WARN "model metadata" "couldn't read it: $(tail -1 <<< "$meta" | cut -c1-120)" ""
 +else
 +    if [[ $rot == 256 ]]; then record PASS "rotated INT4 tag" "block $rot, scale group $grp" "256"
 +    else record FAIL "rotated INT4 tag" "${rot}: not a rotated INT4 file" "256"; fi
-+    if [[ $arch == qwen35 && $nl == 64 ]]; then record PASS "architecture" "$arch, $nl layers, $q4 INT4 tensors" "qwen35, 64 layers"
-+    else record WARN "architecture" "$arch, $nl layers" "qwen35, 64 layers"; fi
++    if [[ $arch == qwen35 && $size != unknown ]]; then record PASS "model" "$model_name ($nl layers, width $hid, $q4 INT4 tensors)" ""
++    else record WARN "model" "$arch, $nl layers, width ${hid:-?}: not a size this script knows, using the 27B's targets" "Qwen3.8-27B, Qwen3.5-9B or 4B"; fi
++    if [[ -n ${INT4_HEAD:-} && $size != 27b ]]; then record WARN "head cache" "INT4_HEAD is set, but the head cache only applies to the 27B: unset it" ""; fi
 +    if [[ $mtp == 0 ]]; then record PASS "MTP layer dropped" "yes" ""; else record WARN "MTP layer dropped" "no ($mtp tensors left)" "dropped"; fi
-+    record INFO "output layer / embeddings" "$head / $emb" "Q8_0 for the accuracy setup"
++    record INFO "output layer / embeddings" "$head / $emb" "Q8_0 for the accuracy setup (the 4B's output layer is tied to the embeddings)"
 +fi
 +if (( n_fail )); then echo; echo "Stopping: this is not the rotated INT4 model from step 3.7."; exit 1; fi
 +
@@ -612,11 +642,11 @@ index 00000000..6bd7a642
 +pp512=$(bench_val "$out/bench-prefill.json" 512 0 0)
 +pp2048=$(bench_val "$out/bench-prefill.json" 2048 0 0)
 +tg128=$(bench_val "$out/bench-decode.json" 0 128 0)
-+check_speed "prompt reading pp512" "$pp512" 1800 1500
-+check_speed "prompt reading pp2048" "$pp2048" 1700 1400
-+check_speed "writing tg128" "$tg128" 44 40
-+if [[ -n $tg128 ]] && ! ge "$tg128" 44 && (( ! switches )); then
-+    note "Writing speed is below 44 tok/s: run again with --switches to see which speedup isn't working."
++check_speed "prompt reading pp512" "$pp512" "${PP512[0]}" "${PP512[1]}"
++check_speed "prompt reading pp2048" "$pp2048" "${PP2048[0]}" "${PP2048[1]}"
++check_speed "writing tg128" "$tg128" "${TG[0]}" "${TG[1]}"
++if [[ -n $tg128 ]] && ! ge "$tg128" "${TG[0]}" && (( ! switches )); then
++    note "Writing speed is below ${TG[0]} tok/s: run again with --switches to see which speedup isn't working."
 +fi
 +
 +# ---------------------------------------------------------------- 4. quality
@@ -628,9 +658,9 @@ index 00000000..6bd7a642
 +    ppl_q=$(ppl_of "$out/ppl-quality.log")
 +    if strip "$out/ppl-quality.log" | grep -q 'rotated INT4 weights.*GGML_INT4=3'; then record PASS "INT4 path switched on" "yes" ""
 +    else record WARN "INT4 path switched on" "the load log doesn't show it" "rotated INT4 weights ... GGML_INT4=3"; fi
-+    if [[ -z $ppl_q ]]; then record FAIL "perplexity, quality preset" "no result (see ppl-quality.log)" "under 20"
-+    elif ge 20 "$ppl_q"; then record PASS "perplexity, quality preset" "$ppl_q" "under 20"
-+    else record FAIL "perplexity, quality preset" "$ppl_q: far too high, the model file or a kernel is wrong" "under 20"; fi
++    if [[ -z $ppl_q ]]; then record FAIL "perplexity, quality preset" "no result (see ppl-quality.log)" "under $PPL_MAX"
++    elif ge "$PPL_MAX" "$ppl_q"; then record PASS "perplexity, quality preset" "$ppl_q" "under $PPL_MAX"
++    else record FAIL "perplexity, quality preset" "$ppl_q: far too high, the model file or a kernel is wrong" "under $PPL_MAX"; fi
 +
 +    if (( ! quick )); then
 +        progress "fast preset"
@@ -638,9 +668,9 @@ index 00000000..6bd7a642
 +        ppl_f=$(ppl_of "$out/ppl-fast.log")
 +        if [[ -n $ppl_f && -n $ppl_q ]]; then
 +            d=$(pct "$ppl_f" "$ppl_q")
-+            if ge 6 "${d#+}"; then record PASS "fast vs quality preset" "$ppl_f ($d%)" "about +3%"
-+            elif ge 10 "${d#+}"; then record WARN "fast vs quality preset" "$ppl_f ($d%)" "about +3%"
-+            else record FAIL "fast vs quality preset" "$ppl_f ($d%)" "about +3%"; note "The fast preset loses too much: keep GGML_INT4_PREFILL=quality."; fi
++            if ge "${GAP[0]}" "${d#+}"; then record PASS "fast vs quality preset" "$ppl_f ($d%)" "$GAP_EXP"
++            elif ge "${GAP[1]}" "${d#+}"; then record WARN "fast vs quality preset" "$ppl_f ($d%)" "$GAP_EXP"
++            else record FAIL "fast vs quality preset" "$ppl_f ($d%)" "$GAP_EXP"; note "The fast preset loses too much: keep GGML_INT4_PREFILL=quality."; fi
 +        else record FAIL "perplexity, fast preset" "no result (see ppl-fast.log)" ""; fi
 +    fi
 +
@@ -673,8 +703,8 @@ index 00000000..6bd7a642
 +        else record WARN "Q8 prompt reading at 32k" "$(fmt "$pp_on") tok/s ($d% vs kernel off)" "faster than off"; note "The new Q8 prefill kernel is slower than without it on your card: set GGML_FA_RDNA3_Q8=0 and report it."; fi
 +    else record FAIL "Q8 prompt reading at 32k" "no result (see bench-q8-*.log)" ""; fi
 +    if [[ -n $tg_on ]]; then
-+        if ge "$tg_on" 38; then record PASS "Q8 writing at 32k" "$(fmt "$tg_on") tok/s" "about 42-46"
-+        else record WARN "Q8 writing at 32k" "$(fmt "$tg_on") tok/s" "about 42-46"; fi
++        if ge "$tg_on" "$TG32K"; then record PASS "Q8 writing at 32k" "$(fmt "$tg_on") tok/s" "$TG32K_EXP"
++        else record WARN "Q8 writing at 32k" "$(fmt "$tg_on") tok/s" "$TG32K_EXP"; fi
 +    fi
 +fi
 +
@@ -700,9 +730,9 @@ index 00000000..6bd7a642
 +    else
 +        record PASS "server start" "ready on port $port" ""
 +        progress "asking the test questions"
-+        client=$(python3 - "$port" "$wiki" 2>&1 <<'EOF'
++        client=$(python3 - "$port" "$wiki" "$SRV_TG" "${TG[0]}" 2>&1 <<'EOF'
 +import json, re, sys, time, unicodedata, urllib.request
-+port, wiki = sys.argv[1], sys.argv[2]
++port, wiki, srv_tg, tg_fine = sys.argv[1], sys.argv[2], float(sys.argv[3]), sys.argv[4]
 +
 +def chat(prompt, max_tokens=200, temperature=0.0):
 +    body = {"model": "x", "messages": [{"role": "user", "content": prompt}], "max_tokens": max_tokens,
@@ -761,7 +791,7 @@ index 00000000..6bd7a642
 +def speed():
 +    ans, t = chat("Write about 250 words on why careful translation of ancient texts matters.", 320, 0.7)
 +    tps, n = t.get("predicted_per_second", 0), t.get("predicted_n", 0)
-+    row("PASS" if tps >= 40 else "WARN", "server writing speed", f"{tps:.1f} tok/s over {n} tokens", "about 44+")
++    row("PASS" if tps >= srv_tg else "WARN", "server writing speed", f"{tps:.1f} tok/s over {n} tokens", f"about {tg_fine}+")
 +
 +safe("exact quote, short document", quote)
 +safe("translation, Ancient Greek", lambda: translate("translation, Ancient Greek", "Ἓν οἶδα ὅτι οὐδὲν οἶδα.", ["know", "nothing"]))
@@ -806,6 +836,8 @@ index 00000000..6bd7a642
 +    echo "# RDNA3 INT4 verification, $(date '+%Y-%m-%d %H:%M')"
 +    echo
 +    echo "$setup_info"
++    echo
++    echo "Model recognised as: ${model_name:-unknown}."
 +    echo
 +    echo "Options: quick=$quick server=$server switches=$switches, took about $mins minutes."
 +    echo
@@ -5337,10 +5369,10 @@ index be577b36..626099d4 100644
      test_cases.emplace_back(new test_gated_delta_net(GGML_TYPE_F32, 4, 64, 127, 1));
 diff --git a/tools/rdna3-int4-quant/gptq_layerwise.py b/tools/rdna3-int4-quant/gptq_layerwise.py
 new file mode 100644
-index 00000000..022b85d4
+index 00000000..1cb1d439
 --- /dev/null
 +++ b/tools/rdna3-int4-quant/gptq_layerwise.py
-@@ -0,0 +1,285 @@
+@@ -0,0 +1,286 @@
 +"""Layer-by-layer GPTQ for the rotated symmetric-INT4 format, reading BF16 weights from a (split) GGUF.
 +
 +Same maths as gptq_rotate.py (rotated-input Hessians, column-wise error feedback, one fp16 scale per --group columns, Q4_0 blocks keyed by GGUF tensor name),
@@ -5612,7 +5644,8 @@ index 00000000..022b85d4
 +
 +if a.validate:
 +    normw = (load("output_norm.weight") - 1).to(dev)
-+    head = load("output.weight", torch.bfloat16).to(dev)                    # [vocab, hidden]
++    head_name = "output.weight" if "output.weight" in T else "token_embd.weight"   # the 4B ties its output head to the embeddings
++    head = load(head_name, torch.bfloat16).to(dev)                          # [vocab, hidden]
 +    nll = 0.0; cnt = 0; half = a.ctx // 2
 +    for c in range(0, hid.shape[0], a.bs):
 +        x = hid[c:c + a.bs].to(dev).float()

@@ -269,7 +269,8 @@ with torch.no_grad():
 
 if a.validate:
     normw = (load("output_norm.weight") - 1).to(dev)
-    head = load("output.weight", torch.bfloat16).to(dev)                    # [vocab, hidden]
+    head_name = "output.weight" if "output.weight" in T else "token_embd.weight"   # the 4B ties its output head to the embeddings
+    head = load(head_name, torch.bfloat16).to(dev)                          # [vocab, hidden]
     nll = 0.0; cnt = 0; half = a.ctx // 2
     for c in range(0, hid.shape[0], a.bs):
         x = hid[c:c + a.bs].to(dev).float()

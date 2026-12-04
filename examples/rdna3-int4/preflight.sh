@@ -3,8 +3,10 @@
 # Read-only: it inspects the machine and your files and changes nothing.
 #
 # Run it from the llama.cpp-int4 folder, before you start and again at any point to see your progress:
-#     examples/rdna3-int4/preflight.sh [--work DIR] [--build DIR]
+#     examples/rdna3-int4/preflight.sh [--size 27b|9b|4b] [--work DIR] [--build DIR]
 #
+#   --size S     which model you are making: 27b (Qwen3.8-27B, the default), 9b or 4b (Qwen3.5-9B / 4B);
+#                sets the file names, disk and RAM the checks expect
 #   --work DIR   folder that holds the model files and texts (default: the current folder)
 #   --build DIR  build folder from SETUP.md step 2 (default: build-rdna3)
 #
@@ -15,15 +17,24 @@ set -uo pipefail
 
 work=$PWD
 build=build-rdna3
+size=27b
 while (( $# )); do
     case "$1" in
+        --size)  size=${2:?--size needs 27b, 9b or 4b}; shift 2 ;;
         --work)  work=${2:?--work needs a folder}; shift 2 ;;
         --build) build=${2:?--build needs a folder}; shift 2 ;;
-        -h|--help) sed -n '2,13p' "$0"; exit 0 ;;
+        -h|--help) sed -n '2,15p' "$0"; exit 0 ;;
         *) echo "unknown option: $1 (try --help)" >&2; exit 2 ;;
     esac
 done
 [[ -d $work ]] || { echo "work folder not found: $work" >&2; exit 2; }
+# per model: file-name stem, GPTQ output name, GiB for download / BF16 GGUF / INT4 GGUF, RAM pass/warn in GiB
+case $size in
+    27b) stem=qwen38-27b; gptq_out=gptq27b_g32.safetensors; d_hf=55; d_bf16=55; d_int4=17; ram_ok=30; ram_min=23; label="Qwen3.8-27B" ;;
+    9b)  stem=qwen35-9b;  gptq_out=gptq9b_g32.safetensors;  d_hf=20; d_bf16=18; d_int4=7;  ram_ok=22; ram_min=14; label="Qwen3.5-9B" ;;
+    4b)  stem=qwen35-4b;  gptq_out=gptq4b_g32.safetensors;  d_hf=10; d_bf16=9;  d_int4=4;  ram_ok=14; ram_min=10; label="Qwen3.5-4B" ;;
+    *) echo "--size must be 27b, 9b or 4b" >&2; exit 2 ;;
+esac
 work=$(cd "$work" && pwd)
 report="$work/preflight-report.txt"
 : > "$report" 2>/dev/null || report=/dev/null
@@ -40,7 +51,7 @@ section() { printf '\n%b%s%b\n' "$B" "$*" "$N"; printf '\n%s\n' "$*" >> "$report
 have()    { command -v "$1" >/dev/null 2>&1; }
 gb()      { awk -v k="$1" 'BEGIN { printf "%.1f", k / 1048576 }'; }   # KiB -> GiB
 
-out "RDNA3 INT4 preflight, $(date '+%Y-%m-%d %H:%M'), work folder $work"
+out "RDNA3 INT4 preflight for $label, $(date '+%Y-%m-%d %H:%M'), work folder $work"
 
 # ---------------------------------------------------------------- source tree
 section "1. Source"
@@ -64,24 +75,23 @@ if [[ $(uname -s) == Linux ]]; then pass "Linux $(uname -r)"; else fail "needs L
 
 mem_kib=$(awk '/^MemTotal:/ { print $2 }' /proc/meminfo 2>/dev/null || echo 0)
 mem_g=$(gb "$mem_kib")
-if   (( mem_kib >= 30 * 1048576 )); then pass "RAM ${mem_g} GiB"
-elif (( mem_kib >= 23 * 1048576 )); then warn "RAM ${mem_g} GiB: 32 GB is recommended; for the long calibration try --hidden-on gpu or fewer samples (--calib 256)"
-else fail "RAM ${mem_g} GiB: the GPTQ step needs about 32 GB"; fi
+if   (( mem_kib >= ram_ok * 1048576 )); then pass "RAM ${mem_g} GiB"
+elif (( mem_kib >= ram_min * 1048576 )); then warn "RAM ${mem_g} GiB: tight for the long calibration of the $label; try fewer samples (--calib 256)"
+else fail "RAM ${mem_g} GiB: the GPTQ step for the $label needs about $((ram_ok + 2)) GB"; fi
 
 threads=$(nproc 2>/dev/null || echo 0)
 if (( threads >= 12 )); then pass "$threads CPU threads"
 else warn "$threads CPU threads: run.sh uses 12; add -t $threads at the end of run.sh/serve.sh commands"; fi
 
 # disk: count only what is still to be made
-f_hf="$work/qwen38-27b"; f_bf16="$work/qwen38-27b-bf16.gguf"; f_gptq="$work/gptq27b_g32.safetensors"
-f_int4="$work/qwen38-27b-rotq4-gptq.gguf"
+f_hf="$work/$stem"; f_gptq="$work/$gptq_out"; f_int4="$work/$stem-rotq4-gptq.gguf"
 shopt -s nullglob
-bf16_files=("$work"/qwen38-27b-bf16*.gguf)
+bf16_files=("$work/$stem"-bf16*.gguf)
 shopt -u nullglob
 need=10
-[[ -f $f_int4 ]] || need=$((need + 17))
-[[ -f $f_int4 || ${#bf16_files[@]} -gt 0 ]] || need=$((need + 55))
-[[ -f $f_int4 || -f $f_hf/config.json ]] || need=$((need + 55))
+[[ -f $f_int4 ]] || need=$((need + d_int4))
+[[ -f $f_int4 || ${#bf16_files[@]} -gt 0 ]] || need=$((need + d_bf16))
+[[ -f $f_int4 || -f $f_hf/config.json ]] || need=$((need + d_hf))
 [[ -d $build ]] || need=$((need + 5))
 avail_kib=$(df -Pk "$work" 2>/dev/null | awk 'NR == 2 { print $4 }')
 avail_g=$(gb "${avail_kib:-0}")
@@ -122,10 +132,14 @@ if [[ -x $rocminfo_bin ]]; then
         while IFS='|' read -r name mk; do
             info "GPU $i: $name ${mk:+($mk)}"
             [[ $name == gfx1100 && $gfx_idx -lt 0 ]] && gfx_idx=$i
+            [[ $name =~ ^gfx110[12]$ && -z ${other_rdna3:-} ]] && other_rdna3="$i:$name"
             i=$((i + 1))
         done <<< "$gpus"
-        if (( gfx_idx < 0 )); then
-            fail "no gfx1100 GPU (RX 7900 XT/XTX) found: the INT4 kernels only run on gfx1100"
+        if (( gfx_idx < 0 )) && [[ -n ${other_rdna3:-} && $size != 27b ]]; then
+            target=${other_rdna3#*:}
+            warn "GPU ${other_rdna3%%:*} is $target (an RX 7600/7700/7800-class RDNA3 card): untested; build with -DAMDGPU_TARGETS=$target and set HIP_VISIBLE_DEVICES=${other_rdna3%%:*}"
+        elif (( gfx_idx < 0 )); then
+            fail "no gfx1100 GPU (RX 7900 XT/XTX) found: the INT4 kernels were built and measured on gfx1100"
         elif (( gfx_idx == 0 )) || [[ -n ${HIP_VISIBLE_DEVICES:-} ]]; then
             pass "gfx1100 is GPU $gfx_idx${HIP_VISIBLE_DEVICES:+ (HIP_VISIBLE_DEVICES=$HIP_VISIBLE_DEVICES)}"
         else
@@ -136,6 +150,7 @@ else
     fail "rocminfo not found (is ROCm installed?)"
 fi
 
+target=${target:-gfx1100}
 clang="$rocm/llvm/bin/clang++"
 if [[ -x $clang ]]; then
     cver=$("$clang" --version 2>/dev/null | head -1)
@@ -153,8 +168,8 @@ __attribute__((global)) void probe(int * p, int4v * o, int8v * acc) {
     *acc = __builtin_amdgcn_wmma_i32_16x16x16_iu4_w32(true, a, true, a, *acc, false);
 }
 EOF
-    if err=$("$clang" -x hip --offload-arch=gfx1100 --cuda-device-only -nogpuinc -nogpulib -O1 -c "$tmp/probe.hip" -o "$tmp/probe.o" 2>&1); then
-        pass "compiler builds the INT4 buffer-load and WMMA instructions for gfx1100"
+    if err=$("$clang" -x hip --offload-arch="$target" --cuda-device-only -nogpuinc -nogpulib -O1 -c "$tmp/probe.hip" -o "$tmp/probe.o" 2>&1); then
+        pass "compiler builds the INT4 buffer-load and WMMA instructions for $target"
     else
         fail "compiler can't build the INT4 kernels (clang ${cmaj:-?}; needs LLVM 19 or newer): upgrade ROCm. First error: $(grep -m1 error <<< "$err")"
     fi
@@ -200,7 +215,7 @@ fi
 if [[ -f $build/CMakeCache.txt ]]; then
     cache="$build/CMakeCache.txt"
     if grep -q '^GGML_HIP:BOOL=ON' "$cache"; then pass "$build configured for HIP"; else fail "$build is not a HIP build: reconfigure with the cmake command in step 2"; fi
-    if grep -qE '^(AMDGPU_TARGETS|GPU_TARGETS)[^=]*=.*gfx1100' "$cache"; then pass "$build targets gfx1100"; else fail "$build doesn't target gfx1100 (-DAMDGPU_TARGETS=gfx1100)"; fi
+    if grep -qE "^(AMDGPU_TARGETS|GPU_TARGETS)[^=]*=.*$target" "$cache"; then pass "$build targets $target"; else fail "$build doesn't target $target (-DAMDGPU_TARGETS=$target)"; fi
     if grep -qE '^GGML_CUDA_FA_QUANTS[^=]*=.*q8_0' "$cache"; then pass "$build has the Q8 cache kernels"
     else warn "$build lacks -DGGML_CUDA_FA_QUANTS=q8_0-q8_0: a Q8 cache would be very slow"; fi
     absent=()
@@ -262,7 +277,7 @@ elif have hf; then warn "only the new 'hf' command is installed: in step 3.3 use
 else fail "Hugging Face download tool missing: pip install huggingface_hub"; fi
 
 # ---------------------------------------------------------------- files and progress
-section "6. Your files and progress (guide's default names, in $work)"
+section "6. Your files and progress ($label, guide's default names, in $work)"
 next=""
 [[ -f $work/wiki.train.raw ]] && pass "wiki.train.raw present" || { warn "wiki.train.raw missing (WikiText-2 raw, needed in step 3)"; next=${next:-"get WikiText-2 raw (wiki.train.raw, wiki.test.raw)"}; }
 [[ -f $work/wiki.test.raw ]] && pass "wiki.test.raw present" || warn "wiki.test.raw missing (needed for the quality check in step 5)"
@@ -286,9 +301,9 @@ bad = [f for f in files if not os.path.exists(os.path.join(d, f)) or os.path.get
 print(f"{len(files)}|{' '.join(bad)}")
 EOF
 )
-    if [[ $shards == noindex || -z $shards ]]; then info "qwen38-27b downloaded (couldn't verify the shards)"
-    elif [[ ${shards#*|} == "" ]]; then pass "qwen38-27b download complete (${shards%%|*} weight files)"
-    else fail "qwen38-27b download incomplete, missing: ${shards#*|} (run the download command again)"; fi
+    if [[ $shards == noindex || -z $shards ]]; then info "$stem downloaded (couldn't verify the shards)"
+    elif [[ ${shards#*|} == "" ]]; then pass "$stem download complete (${shards%%|*} weight files)"
+    else fail "$stem download incomplete, missing: ${shards#*|} (run the download command again)"; fi
 elif [[ ! -f $f_int4 ]]; then
     info "model not downloaded yet (step 3.3)"; next=${next:-"step 3.3: download the model"}
 fi
@@ -302,17 +317,18 @@ import sys
 from gguf import GGUFReader
 r = GGUFReader(sys.argv[1])
 f = r.fields.get("ossicle.int4_rotation_block")
-head = next((t.tensor_type.name for t in r.tensors if t.name == "output.weight"), "?")
+head = next((t.tensor_type.name for t in r.tensors if t.name == "output.weight"), "tied to the embeddings")
 print(("yes" if f is not None else "no") + "|" + head)
 EOF
 )
     if [[ ${meta%%|*} == yes ]]; then pass "rotated INT4 GGUF present (step 3.7 done), output layer ${meta#*|}"
-    elif [[ ${meta%%|*} == no ]]; then fail "qwen38-27b-rotq4-gptq.gguf has no rotation tag: it isn't the rotated INT4 file, redo step 3.7"
+    elif [[ ${meta%%|*} == no ]]; then fail "$(basename "$f_int4") has no rotation tag: it isn't the rotated INT4 file, redo step 3.7"
     else info "rotated INT4 GGUF present (couldn't read its metadata)"; fi
 else
     next=${next:-"step 3.7: write the rotated INT4 GGUF"}
 fi
-[[ -f $work/head_iq4_xs.bin ]] && info "head cache present (optional step 4)"
+[[ -f $work/head_iq4_xs.bin && $size == 27b ]] && info "head cache present (optional step 4)"
+[[ -f $f_int4 ]] && next=""          # the model file is made: earlier steps no longer matter
 if [[ -z $next ]]; then
     if [[ -x $build/bin/llama-bench ]]; then next="step 5, or the full check: examples/rdna3-int4/verify.sh"; else next="step 2: build"; fi
 fi

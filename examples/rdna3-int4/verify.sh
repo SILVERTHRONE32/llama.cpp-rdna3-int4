@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
-# Full check of a finished RDNA3 INT4 Qwen3.8-27B setup (docs/rdna3-int4/SETUP.md): the model file, GPU kernel
-# self-tests, speed, quality, the Q8 cache, and a live server test with exact-quote and translation questions.
+# Full check of a finished RDNA3 INT4 setup (docs/rdna3-int4/SETUP.md): the model file, GPU kernel self-tests,
+# speed, quality, the Q8 cache, and a live server test with exact-quote and translation questions.
+# Works for Qwen3.8-27B, Qwen3.5-9B and Qwen3.5-4B: it recognises the model from the file and uses its targets.
 #
 # Run it from the llama.cpp-int4 folder once step 3 is done, with the same variables as step 5:
 #     export INT4_BIN="$PWD/build-rdna3/bin" INT4_MODEL="$PWD/qwen38-27b-rotq4-gptq.gguf"
@@ -99,7 +100,7 @@ gpu=$( (rocminfo 2>/dev/null || "${ROCM_PATH:-/opt/rocm}/bin/rocminfo" 2>/dev/nu
 rocm_ver=$(cat "${ROCM_PATH:-/opt/rocm}/.info/version" 2>/dev/null || echo unknown)
 commit=$(git rev-parse --short HEAD 2>/dev/null || echo unknown)
 model_size=$(du -h "$INT4_MODEL" 2>/dev/null | cut -f1)
-setup_info="GPU: ${gpu:-unknown} (HIP_VISIBLE_DEVICES=$HIP_VISIBLE_DEVICES) | ROCm $rocm_ver | source commit $commit | model $(basename "$INT4_MODEL") ($model_size) | head cache: ${INT4_HEAD:+yes}${INT4_HEAD:-no}"
+setup_info="GPU: ${gpu:-unknown} (HIP_VISIBLE_DEVICES=$HIP_VISIBLE_DEVICES) | ROCm $rocm_ver | source commit $commit | model $(basename "$INT4_MODEL") ($model_size) | head cache: $([[ -n ${INT4_HEAD:-} ]] && echo yes || echo no)"
 echo "$setup_info"
 
 # ---------------------------------------------------------------- 1. model file
@@ -116,19 +117,32 @@ n = val(f"{arch}.block_count")
 types = {t.name: t.tensor_type.name for t in r.tensors}
 mtp = sum(1 for t in types if t.startswith(f"blk.{n}."))
 q4 = sum(1 for t, ty in types.items() if ty == "Q4_0")
-print(f"{val('ossicle.int4_rotation_block')}|{val('ossicle.int4_scale_group')}|{arch}|{n}|{mtp}|{q4}|{types.get('output.weight', '?')}|{types.get('token_embd.weight', '?')}")
+print(f"{val('ossicle.int4_rotation_block')}|{val('ossicle.int4_scale_group')}|{arch}|{n}|{mtp}|{q4}|{types.get('output.weight', 'tied')}|{types.get('token_embd.weight', '?')}|{val(f'{arch}.embedding_length')}")
 EOF
 )
-IFS='|' read -r rot grp arch nl mtp q4 head emb <<< "$(tail -1 <<< "$meta")"
+IFS='|' read -r rot grp arch nl mtp q4 head emb hid <<< "$(tail -1 <<< "$meta")"
+case "${hid:-}/${nl:-}" in
+    5120/64) size=27b; model_name="Qwen3.8-27B" ;;
+    4096/32) size=9b;  model_name="Qwen3.5-9B" ;;
+    2560/32) size=4b;  model_name="Qwen3.5-4B" ;;
+    *)       size=unknown; model_name="unrecognised" ;;
+esac
+# targets per model: Sachin Mahesh's RX 7900 XT measurements (fast preset), "fine" about 90% of them, "investigate" about 75-80%
+case $size in
+    9b) PP512=(6000 5000) PP2048=(5900 4900) TG=(114 100) TG32K=90  TG32K_EXP="about 105-120 (rough estimate)" PPL_MAX=25 GAP=(6 10) GAP_EXP="about +3%" SRV_TG=100 ;;
+    4b) PP512=(9900 8300) PP2048=(9500 8000) TG=(180 160) TG32K=140 TG32K_EXP="about 170-190 (rough estimate)" PPL_MAX=30 GAP=(9 13) GAP_EXP="about +7%" SRV_TG=160 ;;
+    *)  PP512=(1800 1500) PP2048=(1700 1400) TG=(44 40)   TG32K=38  TG32K_EXP="about 42-46" PPL_MAX=20 GAP=(6 10) GAP_EXP="about +3%" SRV_TG=40 ;;
+esac
 if [[ -z ${head:-} ]]; then
     record WARN "model metadata" "couldn't read it: $(tail -1 <<< "$meta" | cut -c1-120)" ""
 else
     if [[ $rot == 256 ]]; then record PASS "rotated INT4 tag" "block $rot, scale group $grp" "256"
     else record FAIL "rotated INT4 tag" "${rot}: not a rotated INT4 file" "256"; fi
-    if [[ $arch == qwen35 && $nl == 64 ]]; then record PASS "architecture" "$arch, $nl layers, $q4 INT4 tensors" "qwen35, 64 layers"
-    else record WARN "architecture" "$arch, $nl layers" "qwen35, 64 layers"; fi
+    if [[ $arch == qwen35 && $size != unknown ]]; then record PASS "model" "$model_name ($nl layers, width $hid, $q4 INT4 tensors)" ""
+    else record WARN "model" "$arch, $nl layers, width ${hid:-?}: not a size this script knows, using the 27B's targets" "Qwen3.8-27B, Qwen3.5-9B or 4B"; fi
+    if [[ -n ${INT4_HEAD:-} && $size != 27b ]]; then record WARN "head cache" "INT4_HEAD is set, but the head cache only applies to the 27B: unset it" ""; fi
     if [[ $mtp == 0 ]]; then record PASS "MTP layer dropped" "yes" ""; else record WARN "MTP layer dropped" "no ($mtp tensors left)" "dropped"; fi
-    record INFO "output layer / embeddings" "$head / $emb" "Q8_0 for the accuracy setup"
+    record INFO "output layer / embeddings" "$head / $emb" "Q8_0 for the accuracy setup (the 4B's output layer is tied to the embeddings)"
 fi
 if (( n_fail )); then echo; echo "Stopping: this is not the rotated INT4 model from step 3.7."; exit 1; fi
 
@@ -166,11 +180,11 @@ check_speed() {  # name value fine investigate
 pp512=$(bench_val "$out/bench-prefill.json" 512 0 0)
 pp2048=$(bench_val "$out/bench-prefill.json" 2048 0 0)
 tg128=$(bench_val "$out/bench-decode.json" 0 128 0)
-check_speed "prompt reading pp512" "$pp512" 1800 1500
-check_speed "prompt reading pp2048" "$pp2048" 1700 1400
-check_speed "writing tg128" "$tg128" 44 40
-if [[ -n $tg128 ]] && ! ge "$tg128" 44 && (( ! switches )); then
-    note "Writing speed is below 44 tok/s: run again with --switches to see which speedup isn't working."
+check_speed "prompt reading pp512" "$pp512" "${PP512[0]}" "${PP512[1]}"
+check_speed "prompt reading pp2048" "$pp2048" "${PP2048[0]}" "${PP2048[1]}"
+check_speed "writing tg128" "$tg128" "${TG[0]}" "${TG[1]}"
+if [[ -n $tg128 ]] && ! ge "$tg128" "${TG[0]}" && (( ! switches )); then
+    note "Writing speed is below ${TG[0]} tok/s: run again with --switches to see which speedup isn't working."
 fi
 
 # ---------------------------------------------------------------- 4. quality
@@ -182,9 +196,9 @@ if [[ -f $wiki ]]; then
     ppl_q=$(ppl_of "$out/ppl-quality.log")
     if strip "$out/ppl-quality.log" | grep -q 'rotated INT4 weights.*GGML_INT4=3'; then record PASS "INT4 path switched on" "yes" ""
     else record WARN "INT4 path switched on" "the load log doesn't show it" "rotated INT4 weights ... GGML_INT4=3"; fi
-    if [[ -z $ppl_q ]]; then record FAIL "perplexity, quality preset" "no result (see ppl-quality.log)" "under 20"
-    elif ge 20 "$ppl_q"; then record PASS "perplexity, quality preset" "$ppl_q" "under 20"
-    else record FAIL "perplexity, quality preset" "$ppl_q: far too high, the model file or a kernel is wrong" "under 20"; fi
+    if [[ -z $ppl_q ]]; then record FAIL "perplexity, quality preset" "no result (see ppl-quality.log)" "under $PPL_MAX"
+    elif ge "$PPL_MAX" "$ppl_q"; then record PASS "perplexity, quality preset" "$ppl_q" "under $PPL_MAX"
+    else record FAIL "perplexity, quality preset" "$ppl_q: far too high, the model file or a kernel is wrong" "under $PPL_MAX"; fi
 
     if (( ! quick )); then
         progress "fast preset"
@@ -192,9 +206,9 @@ if [[ -f $wiki ]]; then
         ppl_f=$(ppl_of "$out/ppl-fast.log")
         if [[ -n $ppl_f && -n $ppl_q ]]; then
             d=$(pct "$ppl_f" "$ppl_q")
-            if ge 6 "${d#+}"; then record PASS "fast vs quality preset" "$ppl_f ($d%)" "about +3%"
-            elif ge 10 "${d#+}"; then record WARN "fast vs quality preset" "$ppl_f ($d%)" "about +3%"
-            else record FAIL "fast vs quality preset" "$ppl_f ($d%)" "about +3%"; note "The fast preset loses too much: keep GGML_INT4_PREFILL=quality."; fi
+            if ge "${GAP[0]}" "${d#+}"; then record PASS "fast vs quality preset" "$ppl_f ($d%)" "$GAP_EXP"
+            elif ge "${GAP[1]}" "${d#+}"; then record WARN "fast vs quality preset" "$ppl_f ($d%)" "$GAP_EXP"
+            else record FAIL "fast vs quality preset" "$ppl_f ($d%)" "$GAP_EXP"; note "The fast preset loses too much: keep GGML_INT4_PREFILL=quality."; fi
         else record FAIL "perplexity, fast preset" "no result (see ppl-fast.log)" ""; fi
     fi
 
@@ -227,8 +241,8 @@ if (( ! quick )); then
         else record WARN "Q8 prompt reading at 32k" "$(fmt "$pp_on") tok/s ($d% vs kernel off)" "faster than off"; note "The new Q8 prefill kernel is slower than without it on your card: set GGML_FA_RDNA3_Q8=0 and report it."; fi
     else record FAIL "Q8 prompt reading at 32k" "no result (see bench-q8-*.log)" ""; fi
     if [[ -n $tg_on ]]; then
-        if ge "$tg_on" 38; then record PASS "Q8 writing at 32k" "$(fmt "$tg_on") tok/s" "about 42-46"
-        else record WARN "Q8 writing at 32k" "$(fmt "$tg_on") tok/s" "about 42-46"; fi
+        if ge "$tg_on" "$TG32K"; then record PASS "Q8 writing at 32k" "$(fmt "$tg_on") tok/s" "$TG32K_EXP"
+        else record WARN "Q8 writing at 32k" "$(fmt "$tg_on") tok/s" "$TG32K_EXP"; fi
     fi
 fi
 
@@ -254,9 +268,9 @@ if (( server )); then
     else
         record PASS "server start" "ready on port $port" ""
         progress "asking the test questions"
-        client=$(python3 - "$port" "$wiki" 2>&1 <<'EOF'
+        client=$(python3 - "$port" "$wiki" "$SRV_TG" "${TG[0]}" 2>&1 <<'EOF'
 import json, re, sys, time, unicodedata, urllib.request
-port, wiki = sys.argv[1], sys.argv[2]
+port, wiki, srv_tg, tg_fine = sys.argv[1], sys.argv[2], float(sys.argv[3]), sys.argv[4]
 
 def chat(prompt, max_tokens=200, temperature=0.0):
     body = {"model": "x", "messages": [{"role": "user", "content": prompt}], "max_tokens": max_tokens,
@@ -315,7 +329,7 @@ def needle():
 def speed():
     ans, t = chat("Write about 250 words on why careful translation of ancient texts matters.", 320, 0.7)
     tps, n = t.get("predicted_per_second", 0), t.get("predicted_n", 0)
-    row("PASS" if tps >= 40 else "WARN", "server writing speed", f"{tps:.1f} tok/s over {n} tokens", "about 44+")
+    row("PASS" if tps >= srv_tg else "WARN", "server writing speed", f"{tps:.1f} tok/s over {n} tokens", f"about {tg_fine}+")
 
 safe("exact quote, short document", quote)
 safe("translation, Ancient Greek", lambda: translate("translation, Ancient Greek", "Ἓν οἶδα ὅτι οὐδὲν οἶδα.", ["know", "nothing"]))
@@ -360,6 +374,8 @@ mins=$(( ($(date +%s) - started + 59) / 60 ))
     echo "# RDNA3 INT4 verification, $(date '+%Y-%m-%d %H:%M')"
     echo
     echo "$setup_info"
+    echo
+    echo "Model recognised as: ${model_name:-unknown}."
     echo
     echo "Options: quick=$quick server=$server switches=$switches, took about $mins minutes."
     echo

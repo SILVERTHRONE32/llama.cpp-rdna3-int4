@@ -61,6 +61,8 @@ examples/rdna3-int4/preflight.sh   # checks your machine and files; run it again
 examples/rdna3-int4/verify.sh      # when it's done: kernels, speed, quality, Q8 cache and a live server test
 ```
 
+Qwen3.5-4B and Qwen3.5-9B, the fork's original models, work the same way and are much faster; see [Using the 4B or 9B](docs/rdna3-int4/SETUP.md#using-the-4b-or-9b).
+
 The speedup only works with a specially prepared model file (Hadamard-rotated, GPTQ INT4). The guide's Step 3 makes it from the official Qwen3.8-27B weights. Expect an overnight run with the accuracy settings.
 
 This branch is llama.cpp `f8caa5e`. A newer llama.cpp needs the port redone, and a new model generation needs the quantization redone.
