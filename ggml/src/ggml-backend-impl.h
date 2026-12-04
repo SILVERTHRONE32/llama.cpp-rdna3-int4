@@ -113,6 +113,9 @@ extern "C" {
     GGML_API size_t         ggml_backend_meta_n_backends    (ggml_backend_t meta_backend);
     GGML_API ggml_backend_t ggml_backend_meta_simple_backend(ggml_backend_t meta_backend, size_t index);
 
+    // hooks run around the input uploads of small decode splits (GGML_CUDA_BATCH_INPUTS=1), set by a backend at registration
+    GGML_API void ggml_backend_sched_set_input_batch_hooks(void (*begin)(void), void (*end)(void));
+
     //
     // Backend (stream)
     //

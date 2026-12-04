@@ -10,6 +10,7 @@
 
 #include "ggml-backend.h"
 #include "ggml-backend-impl.h"
+#include <cstdlib>
 #include "ggml-alloc.h"
 #include "ggml-impl.h"
 
@@ -2209,6 +2210,31 @@ static void ggml_backend_sched_prefetch_inputs(ggml_backend_sched_t sched, int s
         ggml_backend_event_record(sched->prefetch_events[backend_id], backend);
     }
 }
+// Opt-in backend extension: keep source storage alive while a decode input
+// transaction uploads its tensors, then synchronize once before graph compute.
+static void (*g_input_batch_begin)(void) = nullptr;
+static void (*g_input_batch_end)(void)   = nullptr;
+
+void ggml_backend_sched_set_input_batch_hooks(void (*begin)(void), void (*end)(void)) {
+    g_input_batch_begin = begin;
+    g_input_batch_end   = end;
+}
+
+class ggml_input_batch_scope {
+    bool active = false;
+public:
+    explicit ggml_input_batch_scope(bool decode) {
+        static const bool requested = [] { const char * e = std::getenv("GGML_CUDA_BATCH_INPUTS"); return e && std::atoi(e); }();
+        if (!decode || !requested || !g_input_batch_begin || !g_input_batch_end) return;
+        active = true;
+        g_input_batch_begin();
+    }
+    ~ggml_input_batch_scope() {
+        if (active) g_input_batch_end();
+    }
+    ggml_input_batch_scope(const ggml_input_batch_scope &) = delete;
+    ggml_input_batch_scope & operator=(const ggml_input_batch_scope &) = delete;
+};
 
 static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t sched) {
     GGML_ASSERT(sched);
@@ -2231,6 +2257,16 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
             }
         }
 
+        // Preserve user-input lifetimes and complete the upload transaction
+        // before launching the split. Restrict the extension to small host inputs.
+        {
+        bool batchable = split->n_inputs > 0;
+        for (int input_id = 0; input_id < split->n_inputs; input_id++) {
+            const ggml_tensor * t = split->inputs[input_id];
+            const auto buffer = t->view_src ? t->view_src->buffer : t->buffer;
+            batchable &= buffer && ggml_backend_buffer_is_host(buffer) && ggml_nbytes(t) <= 65536;
+        }
+        ggml_input_batch_scope upload_transaction(batchable);
         // copy the input tensors to the split backend
         // the weights in host memory are copied last, so that the copy callback can read the other inputs of the split
         for (int input_id = 0; input_id < split->n_inputs; input_id++) {
@@ -2247,6 +2283,7 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
             if (ggml_backend_sched_is_host_weight(input) && sched->hv_tensor_requires_copy[hash_id(input)]) {
                 ggml_backend_sched_copy_input(sched, split, input);
             }
+        }
         }
 
         if (!sched->callback_eval) {

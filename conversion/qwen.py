@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import os
 
 from pathlib import Path
 from typing import Any, Callable, Iterable, TYPE_CHECKING
@@ -502,7 +503,8 @@ class _LinearAttentionVReorderBase(Qwen3NextModel):
     # caches one half of a merged weight until the other half arrives, then yields [a | b]
     def _merge_shared_input(self, new_name: str, data: Tensor, bid: int | None) -> Iterable[tuple[str, Tensor]]:
         # a pre-quantized checkpoint carries per-tensor scales, which one merged weight cannot hold
-        if not self._SHARED_INPUT_MERGES or bid is None or self.hparams.get("quantization_config") or self._fp8_e4m3_preserved or self.hadamard_folded_names() or hasattr(data, "get_lora_A_B"):
+        # GGUF_NO_SHARED_INPUT_MERGE=1 keeps the separate tensors (the rotated INT4 tools read them by name)
+        if not self._SHARED_INPUT_MERGES or os.environ.get("GGUF_NO_SHARED_INPUT_MERGE") or bid is None or self.hparams.get("quantization_config") or self._fp8_e4m3_preserved or self.hadamard_folded_names() or hasattr(data, "get_lora_A_B"):
             yield (new_name, data)
             return
 
